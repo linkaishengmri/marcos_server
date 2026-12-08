@@ -21,6 +21,19 @@ else()
    # set (CMAKE_CXX_FLAGS "-static -O3 -std=c++14")   
 endif()
 
-set(SERVER_SRC marcos_server.cpp hardware.cpp iface.cpp mpack/mpack.c)
+set(SERVER_SRC marcos_server.cpp hardware.cpp iface.cpp diagnostics.cpp mpack/mpack.c)
 add_executable(marcos_server ${SERVER_SRC})
 target_link_libraries(marcos_server PRIVATE ${MARCOS_THREAD_LIBRARIES})
+
+# Opt-in host tests use the real TCP/MPack interface with a hardware stub.
+option(MARCOS_DIAGNOSTIC_TESTS "Build hardware-free diagnostic regression tests" OFF)
+if (MARCOS_DIAGNOSTIC_TESTS)
+   enable_testing()
+   find_package(PythonInterp 3 REQUIRED)
+   add_executable(diagnostic_fixture ../tests/diagnostic_fixture.cpp
+                  iface.cpp diagnostics.cpp mpack/mpack.c)
+   target_include_directories(diagnostic_fixture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+   target_link_libraries(diagnostic_fixture PRIVATE ${MARCOS_THREAD_LIBRARIES})
+   add_test(NAME diagnostics COMMAND ${PYTHON_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_diagnostics.py $<TARGET_FILE:diagnostic_fixture>)
+endif()

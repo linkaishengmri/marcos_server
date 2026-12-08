@@ -24,3 +24,66 @@ on the target GCC runtime, linking only =-lpthread= can allow thread creation
 while =std::thread::join()= fails and terminates the server.
 
 Have a look at the [[https://github.com/vnegnev/marcos_extras/wiki][MaRCoS wiki]] for additional information.
+
+* Fault-only diagnostics (mimo_stop_diagnostics)
+
+Normal connections, probes, requests, completed scans, and clean disconnects do
+not create diagnostic records. Existing startup output is unchanged. There is
+no background polling thread or periodic resource log.
+
+Faults are appended to =/tmp/marcos_server_errors.log=. Each file is limited to
+128 KiB, with one replacement backup, =marcos_server_errors.log.1= (at most
+256 KiB total). Files are opened only on a fault and survive a server process
+restart; a board reboot may clear =/tmp=. The GUI's redirection of stdout to
+=/tmp/marcos_server.log= does not overwrite these separate diagnostic files.
+Optionally set =MARCOS_ERROR_LOG= to another writable file before launching.
+
+Records contain UTC time, PID, connection number since process start, peer
+IP/port, request number, packet index/type, command, acquisition ID, elapsed
+request time, cumulative socket byte counts, errno/detail, and a fault-time
+snapshot of RSS, virtual memory, thread/FD counts and available system memory.
+Unavailable resource values are =-1=. Detail strings are bounded and flattened
+to one line; waveforms and RX samples are never logged.
+
+Logged events cover socket read/send/accept failures, incomplete or malformed
+requests, worker/buffer allocation failures, handler exceptions, and existing
+hardware errors/warnings. A send with no forward progress for 10 seconds is
+also recorded; it continues waiting rather than applying a scan timeout. Broken
+pipe sends use =MSG_NOSIGNAL= so they can be logged without terminating the
+server. No automatic restart or protocol/FPGA changes are introduced.
+
+Each event category with unchanged errno emits at most once per 60 seconds.
+The next emitted record includes the number suppressed; a changed errno emits
+immediately. There is no timer that writes suppression summaries. If the log
+cannot be written, stderr fallback is capped at 16 KiB per process. File size
+limits assume one server process uses the path.
+
+Before restarting after a failure, collect both diagnostic files plus:
+
+#+BEGIN_SRC sh
+  pidof marcos_server
+  tail -n 80 /tmp/marcos_server_errors.log
+  dmesg | tail -n 80
+#+END_SRC
+
+SIGKILL (including an OOM kill), power loss, and arbitrary native crashes cannot
+reliably produce an application record; kernel logs remain necessary. This is
+not a watchdog for all hardware waits. The rate limiter intentionally retains
+the first event of a category rather than every repeated failure.
+
+** Hardware-free regression checks
+
+On a Linux host with CMake, a C++17 compiler, Python 3 and Python =msgpack=:
+
+#+BEGIN_SRC sh
+  cmake -S src -B build/diagnostics -DMARCOS_DIAGNOSTIC_TESTS=ON
+  cmake --build build/diagnostics -j2
+  cd build/diagnostics
+  ctest --output-on-failure
+#+END_SRC
+
+These opt-in tests link the real TCP/MPack interface against a hardware stub.
+They cover 6000 quiet connections, partial/malformed requests, error context,
+broken pipes, blocked receivers with independent Stop, rate limiting, bounded
+rotation across restarts, and failure to open the log. Tests do not access a
+board and are excluded from the default server build.

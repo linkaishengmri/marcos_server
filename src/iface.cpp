@@ -8,8 +8,23 @@
 #include <cerrno>
 #include <cstdio>
 #include <exception>
+#include <cstring>
+#include <algorithm>
+#include <limits>
+#include <poll.h>
 
 extern hardware *hw;
+
+namespace {
+std::atomic<uint64_t> connection_count{0};
+
+void copy_node_text(char* target, size_t capacity, mpack_node_t node) {
+	if (mpack_node_type(node) != mpack_type_str) return;
+	size_t length = std::min(capacity - 1, mpack_node_strlen(node));
+	memcpy(target, mpack_node_str(node), length);
+	target[length] = '\0';
+}
+}
 
 std::string version_str(unsigned ver) {
 	std::stringstream v;
@@ -19,22 +34,55 @@ std::string version_str(unsigned ver) {
 
 size_t read_stream(mpack_tree_t* tree, char* buffer, size_t count) {
 	stream_t* stream = (stream_t *)mpack_tree_context(tree);
-	ssize_t step = read(stream->fd, buffer, count);
-	if (step <= 0) mpack_tree_flag_error(tree, mpack_error_io);
-	return step;
+	ssize_t step;
+	do { step = read(stream->fd, buffer, count); } while (step < 0 && errno == EINTR);
+	if (step <= 0) {
+		int error = step < 0 ? errno : 0;
+		// A FIN between complete requests is normal (including connection probes).
+		// data_length also covers a partial next request buffered by MPack read-ahead.
+		if (error || tree->data_length)
+			log_diagnostic(diagnostic_event::receive, &stream->diagnostic, error,
+			               error ? "socket read failed" : "peer closed during an incomplete request");
+		mpack_tree_flag_error(tree, mpack_error_io);
+		return 0;
+	}
+	stream->diagnostic.received += static_cast<size_t>(step);
+	return static_cast<size_t>(step);
 }
 
 void write_stream(mpack_writer_t* writer, const char* buffer, size_t count) {
 	stream_t* stream = (stream_t *)mpack_writer_context(writer);
+	if (stream->io_failed) {
+		mpack_writer_flag_error(writer, mpack_error_io);
+		return;
+	}
 	size_t written = 0;
+	auto progress = std::chrono::steady_clock::now();
 	while (written < count) {
-		ssize_t amount = write(stream->fd, buffer + written, count - written);
+		// Keep SIGPIPE local to this failed send instead of losing the whole server.
+		// Nonblocking sends let us diagnose a stuck receiver without imposing a scan timeout.
+		ssize_t amount = send(stream->fd, buffer + written, count - written, MSG_NOSIGNAL | MSG_DONTWAIT);
 		if (amount < 0 && errno == EINTR) continue;
+		if (amount < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			pollfd wait{stream->fd, POLLOUT, 0};
+			int ready = poll(&wait, 1, 1000);
+			if (ready >= 0 || errno == EINTR) {
+				if (std::chrono::steady_clock::now() - progress >= std::chrono::seconds(10))
+					log_diagnostic(diagnostic_event::send_stalled, &stream->diagnostic, EAGAIN,
+					               "reply send made no progress for at least 10s; still waiting for peer");
+				continue;
+			}
+		}
 		if (amount <= 0) {
+			int error = amount < 0 ? errno : EPIPE;
+			log_diagnostic(diagnostic_event::send, &stream->diagnostic, error, "socket reply send failed");
+			stream->io_failed = true;
 			mpack_writer_flag_error(writer, mpack_error_io);
 			return;
 		}
 		written += (size_t)amount;
+		stream->diagnostic.sent += static_cast<size_t>(amount);
+		progress = std::chrono::steady_clock::now();
 	}
 }
 
@@ -49,6 +97,21 @@ server_action::server_action(mpack_node_t request_root, mpack_writer_t* writer):
 	_request_version = mpack_node_uint(mpack_node_array_at(r, 3));
 
 	_rd = mpack_node_array_at(r, 4);
+	auto& diagnostic = static_cast<stream_t*>(mpack_writer_context(_wr))->diagnostic;
+	diagnostic.packet = _reply_index;
+	diagnostic.type = _request_type;
+	if (_request_type == marcos_emergency_stop) strcpy(diagnostic.command, "emergency_stop");
+	else if (_request_type == marcos_close_server) strcpy(diagnostic.command, "close_server");
+	else if (mpack_node_type(_rd) == mpack_type_map && mpack_node_map_count(_rd))
+		copy_node_text(diagnostic.command, sizeof(diagnostic.command), mpack_node_map_key_at(_rd, 0));
+	if (mpack_node_type(_rd) == mpack_type_map) {
+		auto parameters = _rd;
+		if (_request_type == marcos_request)
+			parameters = mpack_node_map_cstr_optional(_rd, "run_seq");
+		if (mpack_node_type(parameters) == mpack_type_map)
+			copy_node_text(diagnostic.acquisition, sizeof(diagnostic.acquisition),
+			               mpack_node_map_cstr_optional(parameters, "acquisition_id"));
+	}
 	check_version();
 
 	// Start constructing the reply
@@ -78,6 +141,8 @@ mpack_node_t server_action::get_command_and_start_reply(const char* cstr, int &s
 	if (mpack_node_is_missing(node)) status = 0;
 	else if (mpack_node_is_nil(node)) status = -1;
 	else {
+		auto& diagnostic = static_cast<stream_t*>(mpack_writer_context(_wr))->diagnostic;
+		snprintf(diagnostic.command, sizeof(diagnostic.command), "%s", cstr);
 		// write the string into the reply node; next write
 		// will presumably be the reply from the hardware
 		// object
@@ -161,8 +226,11 @@ void server_action::send_reply() {
 void server_action::start_chunks(size_t chunk_size) {
 	if (_chunk_active) return;
 	// Size the buffer generously for one chunk: 4 arrays * up to 8 bytes per entry + overhead.
+	if (chunk_size > (std::numeric_limits<size_t>::max() - 4096) / 32)
+		throw std::length_error("RX chunk buffer size overflow");
 	_chunk_buf_size = chunk_size * 4 * 8 + 4096;
 	_chunk_buf = (char *)malloc(_chunk_buf_size);
+	if (!_chunk_buf) throw std::bad_alloc();
 	mpack_writer_init(&_chunk_wr, _chunk_buf, _chunk_buf_size);
 	mpack_writer_set_context(&_chunk_wr, mpack_writer_context(_wr));
 	mpack_writer_set_flush(&_chunk_wr, &write_stream);
@@ -290,8 +358,16 @@ void server_action::encode_messages() {
 	mpack_finish_map(_wr);
 }
 
-void server_action::add_error(std::string s) { _errors.push_back(s); }
-void server_action::add_warning(std::string s) { _warnings.push_back(s); }
+void server_action::add_error(std::string s) {
+	log_diagnostic(diagnostic_event::request_error,
+	               &static_cast<stream_t*>(mpack_writer_context(_wr))->diagnostic, 0, s.c_str());
+	_errors.push_back(s);
+}
+void server_action::add_warning(std::string s) {
+	log_diagnostic(diagnostic_event::request_warning,
+	               &static_cast<stream_t*>(mpack_writer_context(_wr))->diagnostic, 0, s.c_str());
+	_warnings.push_back(s);
+}
 void server_action::add_info(std::string s) { _infos.push_back(s); }
 
 void server_action::check_version() {
@@ -320,6 +396,7 @@ iface::iface(unsigned port) {
 
 void iface::init(unsigned port) {
 	if ( (_server_fd = socket(AF_INET, SOCK_STREAM, 0) ) < 0) {
+		log_diagnostic(diagnostic_event::startup, nullptr, errno, "socket failed");
 		perror("socket failed");
 		exit(EXIT_FAILURE);
 	}
@@ -327,6 +404,7 @@ void iface::init(unsigned port) {
 	int reuseaddr = 1; // whether to reuse the address
 	if (setsockopt(_server_fd, SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT,
 	               (void *)&reuseaddr , sizeof(reuseaddr)) ) {
+		log_diagnostic(diagnostic_event::startup, nullptr, errno, "setsockopt failed");
 		perror("setsockopt failed");
 		exit(EXIT_FAILURE);
 	}
@@ -337,11 +415,13 @@ void iface::init(unsigned port) {
 	_addrlen = sizeof(_address);
 
 	if (bind(_server_fd, (struct sockaddr *)&_address, _addrlen) < 0) {
+		log_diagnostic(diagnostic_event::startup, nullptr, errno, "bind failed");
 		perror("bind failed");
 		exit(EXIT_FAILURE);
 	}
 
 	if ( listen(_server_fd, 10) ) {
+		log_diagnostic(diagnostic_event::startup, nullptr, errno, "listen failed");
 		perror("listen failed");
 		exit(EXIT_FAILURE);
 	}
@@ -349,13 +429,20 @@ void iface::init(unsigned port) {
 
 void iface::run_stream() {
 	while (_run_iface.load()) {
-		int connection_fd = accept(_server_fd, NULL, NULL);
+		sockaddr_in peer{};
+		socklen_t peer_size = sizeof(peer);
+		int connection_fd = accept(_server_fd, reinterpret_cast<sockaddr*>(&peer), &peer_size);
 		if (connection_fd < 0) {
 			if (!_run_iface.load()) break;
 			if (errno == EINTR) continue;
-			fprintf(stderr, "[%s line %d] socket accept failed\n", __FILE__, __LINE__);
+			log_diagnostic(diagnostic_event::accept, nullptr, errno, "socket accept failed");
 			continue;
 		}
+		uint64_t connection_id = ++connection_count;
+		diagnostic_context diagnostic{connection_fd, connection_id};
+		char ip[INET_ADDRSTRLEN];
+		if (inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)))
+			snprintf(diagnostic.peer, sizeof(diagnostic.peer), "%s:%u", ip, ntohs(peer.sin_port));
 		// Workers may have finished while accept() was waiting. Reclaim their
 		// stacks before allocating another one; never wait for an active scan.
 		reap_connection_threads();
@@ -371,8 +458,8 @@ void iface::run_stream() {
 				}
 				// Keep this asynchronous so a separate emergency-stop connection
 				// can interrupt a blocked run_seq. Keep workers joinable for shutdown.
-				worker.thread = std::thread([this, connection_fd, &worker]() {
-					handle_connection(connection_fd);
+				worker.thread = std::thread([this, diagnostic, &worker]() {
+					handle_connection(diagnostic);
 					worker.finished.store(true, std::memory_order_release);
 				});
 			} catch (...) {
@@ -381,9 +468,12 @@ void iface::run_stream() {
 				throw;
 			}
 		} catch (const std::exception &error) {
+			auto system_error = dynamic_cast<const std::system_error*>(&error);
+			int code = system_error ? system_error->code().value() :
+			           (dynamic_cast<const std::bad_alloc*>(&error) ? ENOMEM : 0);
+			log_diagnostic(diagnostic_event::worker, &diagnostic, code, error.what());
 			connection_finished(connection_fd);
 			close(connection_fd);
-			fprintf(stderr, "Could not start connection worker: %s\n", error.what());
 		}
 	}
 
@@ -400,17 +490,24 @@ void iface::reap_connection_threads(bool join_all) {
 			++worker;
 			continue;
 		}
-		if (worker->thread.joinable()) worker->thread.join();
+		try {
+			if (worker->thread.joinable()) worker->thread.join();
+		} catch (const std::system_error& error) {
+			log_diagnostic(diagnostic_event::worker, nullptr, error.code().value(), error.what());
+			throw; // Preserve the existing failure behavior, but retain its cause.
+		}
 		worker = _connection_threads.erase(worker);
 	}
 }
 
-void iface::handle_connection(int connection_fd) {
+void iface::handle_connection(diagnostic_context diagnostic) {
 	const unsigned max_request_size = 1024*1024*320;
 	const unsigned max_nodes = 8192;
-	stream_t stream{connection_fd};
+	int connection_fd = diagnostic.fd;
+	stream_t stream{connection_fd, diagnostic};
 	char *reply_buf = (char *)malloc(64*1024);
 	if (!reply_buf) {
+		log_diagnostic(diagnostic_event::allocation, &stream.diagnostic, ENOMEM, "64 KiB reply buffer allocation failed");
 		connection_finished(connection_fd);
 		close(connection_fd);
 		return;
@@ -425,11 +522,17 @@ void iface::handle_connection(int connection_fd) {
 
 	bool shutdown_requested = false;
 	while (_run_iface.load()) {
+		++stream.diagnostic.request;
+		stream.diagnostic.started = std::chrono::steady_clock::now();
+		stream.diagnostic.packet = stream.diagnostic.type = 0;
+		strcpy(stream.diagnostic.command, "-");
+		strcpy(stream.diagnostic.acquisition, "-");
 		mpack_tree_parse(&tree);
 		mpack_error_t err = mpack_tree_error(&tree);
 		if (err != mpack_ok) {
 			if (err != mpack_error_io) {
-				fprintf(stderr, "Parsing the MPack tree failed: %s\n", mpack_error_to_string(err));
+				log_diagnostic(diagnostic_event::parse, &stream.diagnostic,
+				               err == mpack_error_memory ? ENOMEM : 0, mpack_error_to_string(err));
 			}
 			break;
 		}
@@ -443,12 +546,20 @@ void iface::handle_connection(int connection_fd) {
 				shutdown_requested = true;
 				break;
 			}
-		} catch (mpack_error &) {
-			fprintf(stderr, "MPack error!\n");
+			if (stream.io_failed || mpack_writer_error(&writer) != mpack_ok) {
+				if (!stream.io_failed)
+					log_diagnostic(diagnostic_event::writer, &stream.diagnostic, 0,
+					               mpack_error_to_string(mpack_writer_error(&writer)));
+				break;
+			}
+		} catch (const std::bad_alloc& error) {
+			log_diagnostic(diagnostic_event::allocation, &stream.diagnostic, ENOMEM, error.what());
 			break;
-		} catch (const std::exception &) {
+		} catch (const std::exception& error) {
+			log_diagnostic(diagnostic_event::exception, &stream.diagnostic, 0, error.what());
 			break;
 		} catch (...) {
+			log_diagnostic(diagnostic_event::exception, &stream.diagnostic, 0, "unknown request exception");
 			break;
 		}
 	}
@@ -462,11 +573,11 @@ void iface::handle_connection(int connection_fd) {
 
 	mpack_error_t err = mpack_tree_destroy(&tree);
 	if (err != mpack_ok && err != mpack_error_io) {
-		fprintf(stderr, "Tearing down the MPack tree failed: %s\n", mpack_error_to_string(err));
+		log_diagnostic(diagnostic_event::parse, &stream.diagnostic, 0, mpack_error_to_string(err));
 	}
 	mpack_error_t writer_err = mpack_writer_destroy(&writer);
 	if (writer_err != mpack_ok && writer_err != mpack_error_io) {
-		fprintf(stderr, "Destroying the MPack writer failed: %s\n", mpack_error_to_string(writer_err));
+		log_diagnostic(diagnostic_event::writer, &stream.diagnostic, 0, mpack_error_to_string(writer_err));
 	}
 
 	connection_finished(connection_fd);

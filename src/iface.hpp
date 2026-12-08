@@ -25,6 +25,7 @@ extern "C" {
 }
 
 #include "mpack/mpack.h"
+#include "diagnostics.hpp"
 #include <atomic>
 #include <cstdint>
 #include <list>
@@ -41,6 +42,8 @@ class hardware;
 /// (TODO: add more if necessary)
 struct stream_t {
 	int fd;
+	diagnostic_context diagnostic;
+	bool io_failed = false;
 };
 
 struct mpack_tree_t;
@@ -185,7 +188,7 @@ private:
 	// the full pthread archive (see CMakeLists.txt) for join() to work.
 	std::list<connection_worker> _connection_threads;
 
-	void handle_connection(int connection_fd);
+	void handle_connection(diagnostic_context diagnostic);
 	void reap_connection_threads(bool join_all = false);
 	void connection_finished(int connection_fd);
 	void stop_other_connections(int except_fd);
